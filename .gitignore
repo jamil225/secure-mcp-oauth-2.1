@@ -1,0 +1,10 @@
+.env
+client_secret*.json
+policy.local.yaml
+.venv/
+.idea/
+__pycache__/
+*.pyc
+*.log
+.pytest_cache/
+.DS_Store

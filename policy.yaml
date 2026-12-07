@@ -1,0 +1,9 @@
+roles:
+  viewer: [calc:add]
+  analyst: [calc:add, calc:multiply]
+  admin: [calc:add, calc:multiply, ext:api] # ext:api reserved for downstream APIs
+
+users:
+  admin@example.com: admin
+  analyst@example.com: analyst
+  viewer@example.com: viewer
