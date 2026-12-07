@@ -56,7 +56,29 @@ Reload in **Skills & Customizations → Installed → MCP Servers**, sign in wit
 
 To verify RBAC live: change your role in `policy.yaml` from `admin` to `viewer`, restart the server, and reload — `multiply` disappears from `tools/list` and direct calls return `403 forbidden`.
 
-## 4. Interview Cheat Sheet (3-Word Anchor Rule)
+## 4. Phase 4 — Enterprise IdP Locally with Keycloak (Docker)
+Run a real enterprise OIDC IdP locally (RS256 JWT access tokens, live `/jwks`, audience binding, and roles in `realm_access.roles` — zero cloud signup):
+
+```bash
+colima start                      # or start Docker Desktop
+docker compose up -d              # Keycloak on http://localhost:8180 (imports keycloak/realm-export.json)
+```
+
+In `.env`, set `AUTH_PROVIDER=keycloak` (copy the `OIDC_*` lines from `.env.example`), then run:
+```bash
+uv run --env-file .env server.py
+```
+
+Connect MCP Inspector (`http://localhost:8742/mcp`) and sign in with any of the 4 pre-baked local users (password `password123`):
+- `admin` → sees `add` + `multiply`
+- `analyst` → sees `add` + `multiply`
+- `viewer` → sees **`add` only** (`multiply` hidden & returns `403 forbidden`)
+- `stranger` → sees **0 tools** (deny-by-default; JWT roles override `policy.yaml` users)
+
+Keycloak Admin Console: `http://localhost:8180` (`admin` / `admin`, realm `calc-mcp`).
+*(Switching to Okta later is just changing `OIDC_CONFIG_URL`, `OIDC_CLIENT_ID`, and `OIDC_CLIENT_SECRET` — `rbac.py` already reads Okta's `groups` claim.)*
+
+## 5. Interview Cheat Sheet (3-Word Anchor Rule)
 - **OAuth 2.1 Proxy (`auth.py`):**
   1. **Library:** `fastmcp.server.auth.providers.google.GoogleProvider`.
   2. **Mechanism:** Bridges MCP's Dynamic Client Registration (RFC 7591) + PKCE to Google's pre-registered OAuth app, keeps Google's opaque token server-side, and issues a FastMCP-signed JWT to the client.

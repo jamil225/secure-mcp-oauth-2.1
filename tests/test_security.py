@@ -92,13 +92,17 @@ def _mint(
     issuer: str = ISSUER,
     audience: str | None = None,
     expires_in_seconds: int = 3600,
+    scopes: list[str] | None = None,
+    extra_claims: dict | None = None,
 ) -> str:
+    claims = {"email": email, "email_verified": email_verified, **(extra_claims or {})}
     return key.create_token(
         subject=email,
         issuer=issuer,
         audience=audience or url,
+        scopes=scopes,
         expires_in_seconds=expires_in_seconds,
-        additional_claims={"email": email, "email_verified": email_verified},
+        additional_claims=claims,
     )
 
 
@@ -268,7 +272,15 @@ async def test_audit_log_excludes_args_and_tokens(server_url: str, keys, caplog)
 
 
 def test_build_auth_env_validation(monkeypatch: pytest.MonkeyPatch):
-    for var in ("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "JWT_SIGNING_KEY"):
+    for var in (
+        "AUTH_PROVIDER",
+        "GOOGLE_CLIENT_ID",
+        "GOOGLE_CLIENT_SECRET",
+        "JWT_SIGNING_KEY",
+        "OIDC_CONFIG_URL",
+        "OIDC_CLIENT_ID",
+        "OIDC_CLIENT_SECRET",
+    ):
         monkeypatch.delenv(var, raising=False)
     with pytest.raises(KeyError):
         build_auth()
@@ -278,3 +290,88 @@ def test_build_auth_env_validation(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("JWT_SIGNING_KEY", "dummy-signing-key-32-bytes-minimum!!")
     provider = build_auth()
     assert isinstance(provider, GoogleProvider)
+
+    monkeypatch.setenv("AUTH_PROVIDER", "keycloak")
+    with pytest.raises(KeyError):
+        build_auth()
+
+    monkeypatch.setenv("AUTH_PROVIDER", "bogus")
+    with pytest.raises(ValueError, match="Unsupported AUTH_PROVIDER"):
+        build_auth()
+
+
+# --- Phase 4: Enterprise JWT roles (Keycloak realm_access / Okta groups) & HTTP 403 ---
+
+
+async def test_keycloak_realm_roles_grant_scopes_without_yaml_user(server_url: str, keys):
+    good_key, _ = keys
+    tok = _mint(
+        good_key,
+        server_url,
+        email="new.hire@enterprise.local",
+        extra_claims={"realm_access": {"roles": ["default-roles-calc-mcp", "analyst"]}},
+    )
+    async with Client(server_url, auth=tok) as client:
+        tools = await client.list_tools()
+        assert sorted(t.name for t in tools) == ["add", "multiply"]
+        res = await client.call_tool("multiply", {"a": 6, "b": 7})
+    assert res.data == 42.0
+
+
+async def test_okta_groups_claim_grants_scopes(server_url: str, keys):
+    good_key, _ = keys
+    tok = _mint(
+        good_key,
+        server_url,
+        email="okta.user@enterprise.local",
+        extra_claims={"groups": ["Everyone", "viewer"]},
+    )
+    async with Client(server_url, auth=tok) as client:
+        tools = await client.list_tools()
+        assert [t.name for t in tools] == ["add"]
+        with pytest.raises(ToolError, match=r"^403 forbidden"):
+            await client.call_tool("multiply", {"a": 2, "b": 3})
+
+
+async def test_jwt_roles_override_local_yaml_users(server_url: str, keys):
+    # Even though analyst@example.com is in policy.yaml, an IdP token with no calc roles is denied.
+    good_key, _ = keys
+    tok = _mint(
+        good_key,
+        server_url,
+        email="analyst@example.com",
+        extra_claims={"realm_access": {"roles": ["default-roles-calc-mcp"]}},
+    )
+    async with Client(server_url, auth=tok) as client:
+        assert await client.list_tools() == []
+        with pytest.raises(ToolError, match=r"^403 forbidden"):
+            await client.call_tool("add", {"a": 1, "b": 1})
+
+
+async def test_missing_token_required_scope_rejected_at_http_boundary(keys, test_policy: Path):
+    good_key, _ = keys
+    port = _free_port()
+    mcp_url = f"http://127.0.0.1:{port}/mcp"
+    verifier = JWTVerifier(
+        public_key=good_key.public_key,
+        issuer=ISSUER,
+        audience=mcp_url,
+        required_scopes=["mcp:access"],
+    )
+    app = create_server(verifier, str(test_policy)).http_app(transport="http")
+    srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    thread = threading.Thread(target=srv.run, daemon=True)
+    thread.start()
+    _wait_ready(port)
+    try:
+        tok_without_scope = _mint(good_key, mcp_url, email="analyst@example.com", scopes=["openid"])
+        resp = await _raw_post(mcp_url, {"Authorization": f"Bearer {tok_without_scope}"})
+        assert resp.status_code == 401
+
+        tok_with_scope = _mint(good_key, mcp_url, email="analyst@example.com", scopes=["openid", "mcp:access"])
+        async with Client(mcp_url, auth=tok_with_scope) as client:
+            res = await client.call_tool("add", {"a": 10, "b": 5})
+        assert res.data == 15.0
+    finally:
+        srv.should_exit = True
+        thread.join(timeout=5)

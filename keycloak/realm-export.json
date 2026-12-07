@@ -1,0 +1,86 @@
+{
+  "realm": "calc-mcp",
+  "enabled": true,
+  "sslRequired": "none",
+  "roles": {
+    "realm": [
+      { "name": "viewer", "description": "Can call add only" },
+      { "name": "analyst", "description": "Can call add and multiply" },
+      { "name": "admin", "description": "Full access including future ext:api" }
+    ]
+  },
+  "clients": [
+    {
+      "clientId": "calc-mcp-proxy",
+      "name": "calc-mcp OIDC Proxy",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "secret": "calc-mcp-local-dev-secret",
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": true,
+      "redirectUris": [
+        "http://localhost:8742/auth/callback",
+        "http://127.0.0.1:8742/auth/callback"
+      ],
+      "webOrigins": [
+        "http://localhost:8742",
+        "http://127.0.0.1:8742"
+      ],
+      "protocolMappers": [
+        {
+          "name": "calc-mcp-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.custom.audience": "http://localhost:8742/mcp",
+            "id.token.claim": "false",
+            "access.token.claim": "true"
+          }
+        }
+      ]
+    }
+  ],
+  "users": [
+    {
+      "username": "viewer",
+      "email": "viewer@example.com",
+      "emailVerified": true,
+      "enabled": true,
+      "firstName": "Val",
+      "lastName": "Viewer",
+      "credentials": [{ "type": "password", "value": "password123", "temporary": false }],
+      "realmRoles": ["viewer"]
+    },
+    {
+      "username": "analyst",
+      "email": "analyst@example.com",
+      "emailVerified": true,
+      "enabled": true,
+      "firstName": "Alex",
+      "lastName": "Analyst",
+      "credentials": [{ "type": "password", "value": "password123", "temporary": false }],
+      "realmRoles": ["analyst"]
+    },
+    {
+      "username": "admin",
+      "email": "admin@example.com",
+      "emailVerified": true,
+      "enabled": true,
+      "firstName": "Ada",
+      "lastName": "Admin",
+      "credentials": [{ "type": "password", "value": "password123", "temporary": false }],
+      "realmRoles": ["admin"]
+    },
+    {
+      "username": "stranger",
+      "email": "stranger@example.com",
+      "emailVerified": true,
+      "enabled": true,
+      "firstName": "Sam",
+      "lastName": "Stranger",
+      "credentials": [{ "type": "password", "value": "password123", "temporary": false }],
+      "realmRoles": []
+    }
+  ]
+}

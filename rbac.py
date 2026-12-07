@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 import json
 import logging
 import time
@@ -11,12 +12,22 @@ audit = logging.getLogger("audit")
 log = logging.getLogger("rbac")
 
 
-def load_policy(path: str) -> dict[str, set[str]]:
-    """Map lowercased email -> allowed scopes; unknown role raises KeyError at startup."""
+@dataclass(frozen=True)
+class Policy:
+    roles: dict[str, set[str]]
+    users: dict[str, set[str]]
+
+
+def load_policy(path: str) -> Policy:
+    """Load role->scopes and email->scopes; unknown user role raises KeyError at startup."""
     with open(path) as f:
-        policy = yaml.safe_load(f)
-    roles = policy["roles"]
-    return {email.lower(): set(roles[role]) for email, role in policy["users"].items()}
+        raw = yaml.safe_load(f)
+    roles = {name: set(scopes) for name, scopes in raw["roles"].items()}
+    users = {
+        email.lower(): set(roles[role])
+        for email, role in (raw.get("users") or {}).items()
+    }
+    return Policy(roles=roles, users=users)
 
 
 def _is_verified(val: object) -> bool:
@@ -24,8 +35,19 @@ def _is_verified(val: object) -> bool:
     return val is True or (isinstance(val, str) and val.lower() == "true")
 
 
+def _jwt_roles(claims: dict) -> list[str] | None:
+    """Extract IdP-asserted roles (Keycloak realm_access.roles, Okta groups, or generic roles)."""
+    if isinstance(claims.get("realm_access"), dict) and "roles" in claims["realm_access"]:
+        return list(claims["realm_access"]["roles"] or [])
+    if "groups" in claims:
+        return list(claims["groups"] or [])
+    if "roles" in claims:
+        return list(claims["roles"] or [])
+    return None
+
+
 class RBACMiddleware(Middleware):
-    def __init__(self, policy: dict[str, set[str]]) -> None:
+    def __init__(self, policy: Policy) -> None:
         self.policy = policy
 
     def _caller(self) -> tuple[str, set[str]]:
@@ -35,7 +57,16 @@ class RBACMiddleware(Middleware):
         if not _is_verified(claims.get("email_verified")):
             log.warning("RBAC deny: email=%r email_verified=%r", email, claims.get("email_verified"))
             return "", set()
-        scopes = self.policy.get(email, set())
+
+        jwt_roles = _jwt_roles(claims)
+        if jwt_roles is not None:
+            # Enterprise IdP (Keycloak/Okta): JWT claims are authoritative; ignore local users list.
+            scopes = set().union(*(self.policy.roles.get(r, set()) for r in jwt_roles))
+            if not scopes:
+                log.warning("RBAC deny: email=%r jwt_roles=%r granted no scopes", email, jwt_roles)
+            return email, scopes
+
+        scopes = self.policy.users.get(email, set())
         if not scopes:
             log.warning("RBAC deny: email=%r not in policy.yaml", email)
         return email, scopes
