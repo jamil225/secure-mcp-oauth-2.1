@@ -1,10 +1,13 @@
 .env
 client_secret*.json
 policy.local.yaml
+learning/
 .venv/
 .idea/
 __pycache__/
 *.pyc
 *.log
 .pytest_cache/
+.ruff_cache/
+.mypy_cache/
 .DS_Store

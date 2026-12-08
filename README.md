@@ -1,50 +1,106 @@
-# secure-mcp-oauth-2.1 — Enterprise-Grade Secured MCP Server (OAuth 2.1 + RBAC)
+# secure-mcp-oauth-2.1 — Enterprise-Grade Secured MCP Server
 
-An enterprise-grade secured Model Context Protocol (MCP) server built with FastMCP over Streamable HTTP, enforcing OAuth 2.1 (PKCE + DCR via `GoogleProvider` proxy), deny-by-default YAML-backed RBAC middleware, structured JSON audit logging (no PII/args/tokens), strict Pydantic schema & overflow boundaries, and an offline RS256 JWT security test suite.
+A hardened Model Context Protocol (MCP) Resource Server built with Python 3.12 and FastMCP over Streamable HTTP. Designed with banking-grade authentication, authorization, input validation, rate limiting, and auditability.
 
-## 1. Google Cloud OAuth Setup (~10 min)
-1. [Google Cloud Console](https://console.cloud.google.com/) → create/select project `calc-mcp`.
-2. **APIs & Services → OAuth consent screen**: External, publishing status **Testing**, add your Gmail under **Test users**, add scopes `openid` and `https://www.googleapis.com/auth/userinfo.email`.
-3. **Credentials → Create Credentials → OAuth client ID → Web application**:
-   - **Authorized redirect URI** (exact match): `http://localhost:8742/auth/callback`
-4. Copy `.env.example` to `.env` and fill in your credentials + a signing key:
-   ```bash
-   cp .env.example .env
-   python3 -c "import secrets; print(secrets.token_urlsafe(32))"
-   ```
+## Security Architecture & Controls
 
-## 2. Run & Test
-```bash
-uv sync
-uv run pytest -v                  # 18 offline RS256 + RBAC + validation tests
-uv run --env-file .env server.py  # starts on http://127.0.0.1:8742/mcp
+- **OAuth 2.1 Authentication (`src/calc_mcp/auth.py`):**
+  - Supports **Google OAuth** (`GoogleProvider`) and enterprise **OIDC / RS256 JWKS** (`OIDCProxy` for Keycloak, Okta, or Entra ID).
+  - Enforces PKCE (`S256`), DCR (RFC 7591) + CIMD (SEP-991), strict redirect URI allow-listing, proxy consent (`require_authorization_consent=True`), and bounded 15-minute access token lifetimes (`ACCESS_TOKEN_TTL_SECONDS`).
+  - Zero token passthrough: upstream IdP tokens remain server-side; inbound tokens are strictly audience-bound (RFC 8707).
+- **Deny-by-Default RBAC & SIEM Audit (`src/calc_mcp/rbac.py`):**
+  - Startup YAML schema validation (`PolicyFile` with `extra="forbid"`) prevents malformed policies from booting.
+  - Authoritative JWT role resolution (`realm_access.roles` for Keycloak, `groups` for Okta, or `roles`) overrides local `policy.yaml` user mappings when present.
+  - Defense in depth: filters `tools/list` and enforces scopes independently on `tools/call` (`403 forbidden` `ToolError`).
+  - Emits one JSON audit record per tool call to `stderr` (`ts`, `event`, `request_id`, `session_id`, `sub`, `client_id`, `email`, `tool`, `scope`, `allowed`, `outcome`, `latency_ms`) — never logging tool arguments or bearer tokens.
+- **Runtime Hardening (`src/calc_mcp/server.py`, `src/calc_mcp/settings.py`):**
+  - Fail-fast `pydantic-settings` configuration with `SecretStr` masking, minimum 32-character `JWT_SIGNING_KEY`, and mandatory `https://` URLs when `ENVIRONMENT=production`.
+  - Per-principal token-bucket rate limiting (`RateLimitingMiddleware`) isolated by `sub`/`client_id`.
+  - `mask_error_details=True` prevents internal Python stack traces from leaking to LLM clients while preserving intentional `ToolError` responses.
+  - Strict Pydantic input schemas (`allow_inf_nan=False`), `math.isfinite()` overflow guards, per-tool execution timeouts, MCP `ToolAnnotations`, and an unauthenticated `/healthz` liveness probe.
+
+## Project Layout
+
+```text
+├── .github/workflows/ci.yml   # Ruff, mypy --strict, Bandit, Pytest CI pipeline
+├── docker-compose.yml         # Local Keycloak 26 OIDC IdP
+├── keycloak/realm-export.json # Pre-configured realm, audience mapper, roles & demo users
+├── policy.yaml                # Role-to-scope RBAC policy
+├── pyproject.toml             # Hatchling build, Ruff, mypy --strict, Pytest config
+├── src/calc_mcp/
+│   ├── settings.py            # Fail-fast pydantic-settings + SecretStr validation
+│   ├── auth.py                # GoogleProvider & OIDCProxy (RS256 JWKS) factory
+│   ├── rbac.py                # Schema-validated RBAC + SIEM JSON audit middleware
+│   └── server.py              # FastMCP factory, rate limiting, tools & /healthz
+└── tests/test_security.py     # 27 offline RS256, RBAC, rate-limit & hardening tests
 ```
 
-Quick manual checks while the server is running:
+## Quick Start
+
+### 1. Install & Run Quality/Security Gates
 ```bash
+uv sync
+uv run ruff check .
+uv run ruff format --check .
+uv run mypy src tests
+uv run bandit -q -r src
+uv run pytest -v
+```
+
+### 2. Configure Environment
+```bash
+cp .env.example .env
+python3 -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+Set `JWT_SIGNING_KEY` (minimum 32 characters) and your chosen provider credentials in `.env`.
+
+### 3. Run the Server
+```bash
+uv run --env-file .env calc-mcp
+# Listening on http://127.0.0.1:8742/mcp (liveness probe: GET /healthz)
+```
+
+Verify the authentication boundary and discovery metadata:
+```bash
+curl -s http://127.0.0.1:8742/healthz
+# {"status":"ok"}
+
 curl -i -X POST http://127.0.0.1:8742/mcp
-# Expect: HTTP/1.1 401 Unauthorized + WWW-Authenticate: Bearer ... resource_metadata=...
+# HTTP/1.1 401 Unauthorized + WWW-Authenticate: Bearer ... resource_metadata=...
 
 curl -s http://127.0.0.1:8742/.well-known/oauth-protected-resource/mcp | python3 -m json.tool
 ```
 
-## 3. Connect Clients
+## Enterprise IdP Locally with Keycloak (Docker)
 
-### MCP Inspector (best for debugging OAuth step by step)
+Run a local RS256 OIDC IdP with live `/jwks`, audience binding (`http://localhost:8742/mcp`), and roles in `realm_access.roles`:
+
+```bash
+docker compose up -d
+```
+
+Set `AUTH_PROVIDER=keycloak` (copy the `OIDC_*` variables from `.env.example`) in `.env` and start the server. Pre-configured local development users (password `password123`):
+- `admin` / `analyst` → `add` and `multiply`
+- `viewer` → `add` only (`multiply` hidden & returns `403 forbidden`)
+- `stranger` → `0` tools (deny-by-default)
+
+Keycloak Admin Console: `http://localhost:8180` (`admin` / `admin`, realm `calc-mcp`). Switching to Okta or Entra ID requires only updating `OIDC_CONFIG_URL`, `OIDC_CLIENT_ID`, and `OIDC_CLIENT_SECRET`.
+
+## Connect MCP Clients
+
+### MCP Inspector
 ```bash
 npx @modelcontextprotocol/inspector
 ```
-Select **Streamable HTTP** → `http://localhost:8742/mcp` → complete Google login.
+Select **Streamable HTTP** → `http://localhost:8742/mcp`.
 
 ### Antigravity (`~/.gemini/config/mcp_config.json`)
-Try **Option A** first; if Antigravity loops on 401, use **Option B** (the `mcp-remote` stdio bridge):
-
 ```json
 "calc-mcp": {
   "url": "http://localhost:8742/mcp"
 }
 ```
-
+Fallback via `mcp-remote` if needed:
 ```json
 "calc-mcp": {
   "command": "/opt/homebrew/bin/npx",
@@ -52,42 +108,3 @@ Try **Option A** first; if Antigravity loops on 401, use **Option B** (the `mcp-
   "env": { "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" }
 }
 ```
-Reload in **Skills & Customizations → Installed → MCP Servers**, sign in with Google, and ask: *"use calc-mcp to add 2 and 3"*.
-
-To verify RBAC live: change your role in `policy.yaml` from `admin` to `viewer`, restart the server, and reload — `multiply` disappears from `tools/list` and direct calls return `403 forbidden`.
-
-## 4. Phase 4 — Enterprise IdP Locally with Keycloak (Docker)
-Run a real enterprise OIDC IdP locally (RS256 JWT access tokens, live `/jwks`, audience binding, and roles in `realm_access.roles` — zero cloud signup):
-
-```bash
-colima start                      # or start Docker Desktop
-docker compose up -d              # Keycloak on http://localhost:8180 (imports keycloak/realm-export.json)
-```
-
-In `.env`, set `AUTH_PROVIDER=keycloak` (copy the `OIDC_*` lines from `.env.example`), then run:
-```bash
-uv run --env-file .env server.py
-```
-
-Connect MCP Inspector (`http://localhost:8742/mcp`) and sign in with any of the 4 pre-baked local users (password `password123`):
-- `admin` → sees `add` + `multiply`
-- `analyst` → sees `add` + `multiply`
-- `viewer` → sees **`add` only** (`multiply` hidden & returns `403 forbidden`)
-- `stranger` → sees **0 tools** (deny-by-default; JWT roles override `policy.yaml` users)
-
-Keycloak Admin Console: `http://localhost:8180` (`admin` / `admin`, realm `calc-mcp`).
-*(Switching to Okta later is just changing `OIDC_CONFIG_URL`, `OIDC_CLIENT_ID`, and `OIDC_CLIENT_SECRET` — `rbac.py` already reads Okta's `groups` claim.)*
-
-## 5. Interview Cheat Sheet (3-Word Anchor Rule)
-- **OAuth 2.1 Proxy (`auth.py`):**
-  1. **Library:** `fastmcp.server.auth.providers.google.GoogleProvider`.
-  2. **Mechanism:** Bridges MCP's Dynamic Client Registration (RFC 7591) + PKCE to Google's pre-registered OAuth app, keeps Google's opaque token server-side, and issues a FastMCP-signed JWT to the client.
-  3. **Failure Mode:** Missing/expired/wrong-`aud` bearer token → HTTP `401 Unauthorized` + `WWW-Authenticate` with RFC 9728 `resource_metadata`.
-- **RBAC & Audit (`rbac.py`):**
-  1. **Library:** `fastmcp.server.middleware.Middleware` (`on_list_tools`, `on_call_tool`) + `get_access_token()`.
-  2. **Mechanism:** Verifies `email_verified` (handling Google's `"true"`/`"false"` strings), maps lowercased email → role → scopes from `policy.yaml`, filters `tools/list`, enforces on `tools/call`, and logs JSON decision metadata to stderr.
-  3. **Failure Mode:** Missing scope, unverified email, or unknown user → MCP `ToolError` (`403 forbidden`) with `"allowed": false` audit entry (never leaks args or tokens).
-- **Schema & Overflow Boundary (`server.py`):**
-  1. **Library:** `pydantic.Field(allow_inf_nan=False)` + `math.isfinite`.
-  2. **Mechanism:** Rejects `NaN`/`Infinity` at JSON-Schema validation before the tool runs, and rejects arithmetic overflow (`1e308 * 10`) before returning.
-  3. **Failure Mode:** `NaN`/`Infinity` input → validation `ToolError`; overflow → `ToolError("overflow: result is not finite")`.
