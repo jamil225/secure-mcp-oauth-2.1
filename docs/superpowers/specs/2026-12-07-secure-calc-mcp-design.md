@@ -89,7 +89,7 @@ server, and issues **its own signed JWT** to the MCP client.
        analyst: [calc:add, calc:multiply]
        admin:   [calc:add, calc:multiply, ext:api]   # ext:api reserved for Phase 3
      users:
-       jamil.ahmad7720@gmail.com: admin
+       admin@example.com: admin
      ```
    - Each tool declares exactly one required scope: `add` → `calc:add`, `multiply` → `calc:multiply`.
    - **Deny by default:** an unknown email, an unverified email, a tool with no declared scope, or a missing
