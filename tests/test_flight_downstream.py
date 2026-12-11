@@ -1,5 +1,6 @@
 """End-to-end RS256 service-to-service tests for MCP -> downstream Flight API."""
 
+import asyncio
 import socket
 import threading
 import time
@@ -19,7 +20,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from calc_mcp.downstream import FlightAPIClient, TokenExchanger
+from calc_mcp.downstream import CircuitBreaker, CircuitState, FlightAPIClient, TokenExchanger
 from calc_mcp.server import create_server
 
 IDP_ISSUER = "https://test-idp.local"
@@ -124,9 +125,42 @@ def _mock_flight_api(sts_public_key: str) -> Starlette:
             return JSONResponse({"detail": "idor forbidden"}, status_code=403)
         return JSONResponse(rec)
 
+    async def search(request: Request) -> JSONResponse:
+        claims, err = _auth(request, "flights:read")
+        if err is not None or claims is None:
+            return err or JSONResponse({}, status_code=401)
+        await asyncio.sleep(0.12)
+        return JSONResponse(
+            {
+                "origin": request.query_params["origin"],
+                "destination": request.query_params["destination"],
+                "departure_date": request.query_params["departure_date"],
+                "flights": [{"flight_number": "6E-512", "airline": "IndiGo", "fare_inr": 4850}],
+            }
+        )
+
+    async def weather(request: Request) -> JSONResponse:
+        claims, err = _auth(request, "flights:read")
+        if err is not None or claims is None:
+            return err or JSONResponse({}, status_code=401)
+        await asyncio.sleep(0.12)
+        airport = str(request.path_params["airport"]).upper()
+        return JSONResponse({"airport": airport, "condition": "Clear", "delay_risk": "low"})
+
+    async def status(request: Request) -> JSONResponse:
+        claims, err = _auth(request, "flights:read")
+        if err is not None or claims is None:
+            return err or JSONResponse({}, status_code=401)
+        await asyncio.sleep(0.12)
+        fn = str(request.path_params["flight_number"]).upper()
+        return JSONResponse({"flight_number": fn, "status": "on_time", "gate": "B14"})
+
     return Starlette(
         routes=[
             Route("/flights/book", book, methods=["POST"]),
+            Route("/flights/search", search, methods=["GET"]),
+            Route("/flights/weather/{airport:str}", weather, methods=["GET"]),
+            Route("/flights/status/{flight_number:str}", status, methods=["GET"]),
             Route("/flights/{pnr:str}", get_one, methods=["GET"]),
         ]
     )
@@ -221,7 +255,14 @@ async def test_admin_books_flight_via_mcp_and_gets_pnr(stack: dict[str, Any]) ->
     tok = _mint_user(stack["idp_key"], stack["mcp_url"], "admin@example.com", "admin")
     async with Client(stack["mcp_url"], auth=tok) as client:
         tools = sorted(t.name for t in await client.list_tools())
-        assert tools == ["book_flight", "get_flight_booking"]
+        assert tools == [
+            "book_flight",
+            "get_airport_weather",
+            "get_flight_booking",
+            "get_flight_status",
+            "get_trip_overview",
+            "search_flights",
+        ]
         res = await client.call_tool(
             "book_flight",
             {
@@ -407,6 +448,109 @@ async def test_transient_504_retries_and_succeeds_with_idempotency(
 
         with pytest.raises(ToolError, match="unavailable after retries"):
             await client.get_booking(subject_sub="admin@example.com", pnr="R3TRY9")
+    finally:
+        srv.should_exit = True
+        thread.join(timeout=5)
+
+
+async def test_parallel_tool_calls_and_trip_overview_execute_concurrently(
+    stack: dict[str, Any],
+) -> None:
+    tok = _mint_user(stack["idp_key"], stack["mcp_url"], "admin@example.com", "admin")
+    async with Client(stack["mcp_url"], auth=tok) as client:
+        # 1. Three separate MCP tool calls fired in parallel via asyncio.gather (each sleeps 0.12s).
+        t0 = time.monotonic()
+        r_search, r_weather, r_status = await asyncio.gather(
+            client.call_tool(
+                "search_flights",
+                {"origin": "PNQ", "destination": "BLR", "departure_date": "2026-12-22"},
+            ),
+            client.call_tool("get_airport_weather", {"airport": "PNQ"}),
+            client.call_tool("get_flight_status", {"flight_number": "6E-512"}),
+        )
+        parallel_elapsed = time.monotonic() - t0
+        assert r_search.data["flights"][0]["flight_number"] == "6E-512"
+        assert r_weather.data["airport"] == "PNQ"
+        assert r_status.data["status"] == "on_time"
+        # Serial would be >= 0.36s; parallel should complete well under 0.34s.
+        assert parallel_elapsed < 0.34
+
+        # 2. Composite get_trip_overview fans out 3 downstream HTTP calls in parallel.
+        t1 = time.monotonic()
+        overview = (
+            await client.call_tool(
+                "get_trip_overview",
+                {"origin": "PNQ", "destination": "BLR", "departure_date": "2026-12-22"},
+            )
+        ).data
+        overview_elapsed = time.monotonic() - t1
+        assert overview["route"] == "PNQ->BLR"
+        assert overview["origin_weather"]["airport"] == "PNQ"
+        assert overview["destination_weather"]["airport"] == "BLR"
+        assert overview_elapsed < 0.34
+
+
+async def test_circuit_breaker_closed_open_half_open_recovery(
+    keypairs: tuple[RSAKeyPair, RSAKeyPair],
+) -> None:
+    _, sts_key = keypairs
+    mode = {"status": 504, "hits": 0}
+
+    async def dynamic_weather(_request: Request) -> JSONResponse:
+        mode["hits"] += 1
+        if mode["status"] == 200:
+            return JSONResponse({"airport": "PNQ", "condition": "Clear"})
+        return JSONResponse({"detail": "error"}, status_code=mode["status"])
+
+    app = Starlette(routes=[Route("/flights/weather/{airport:str}", dynamic_weather)])
+    port = _free_port()
+    srv, thread = _run_bg(app, port)
+    try:
+        breaker = CircuitBreaker(failure_threshold=2, recovery_timeout_seconds=0.15)
+        exchanger = TokenExchanger(
+            signing_key=sts_key.private_key.get_secret_value(), algorithm="RS256"
+        )
+        client = FlightAPIClient(
+            base_url=f"http://127.0.0.1:{port}",
+            exchanger=exchanger,
+            max_retries=0,
+            circuit_breaker=breaker,
+        )
+
+        def _state() -> CircuitState:
+            return breaker.state
+
+        # 404 client error must NOT trip the breaker.
+        mode["status"] = 404
+        with pytest.raises(ToolError, match="booking not found"):
+            await client.get_airport_weather(subject_sub="admin@example.com", airport="PNQ")
+        assert _state() is CircuitState.CLOSED
+
+        # 2 transient 504 failures trip CLOSED -> OPEN.
+        mode["status"] = 504
+        for _ in range(2):
+            with pytest.raises(ToolError, match="unavailable after retries"):
+                await client.get_airport_weather(subject_sub="admin@example.com", airport="PNQ")
+        assert _state() is CircuitState.OPEN
+
+        # While OPEN, call fails fast with ZERO downstream HTTP hits!
+        hits_before = mode["hits"]
+        with pytest.raises(ToolError, match="circuit breaker open"):
+            await client.get_airport_weather(subject_sub="admin@example.com", airport="PNQ")
+        assert mode["hits"] == hits_before
+
+        # Wait past recovery cooldown: failing probe in HALF_OPEN re-opens breaker.
+        await asyncio.sleep(0.18)
+        with pytest.raises(ToolError, match="unavailable after retries"):
+            await client.get_airport_weather(subject_sub="admin@example.com", airport="PNQ")
+        assert _state() is CircuitState.OPEN
+
+        # Wait again, backend recovers -> HALF_OPEN probe succeeds -> CLOSED!
+        await asyncio.sleep(0.18)
+        mode["status"] = 200
+        res = await client.get_airport_weather(subject_sub="admin@example.com", airport="PNQ")
+        assert res["airport"] == "PNQ"
+        assert _state() is CircuitState.CLOSED
     finally:
         srv.should_exit = True
         thread.join(timeout=5)

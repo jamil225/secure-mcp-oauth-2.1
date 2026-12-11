@@ -35,6 +35,9 @@ PassengerName = Annotated[
     str, Field(min_length=2, max_length=80, description="Passenger full name")
 ]
 PnrCode = Annotated[str, Field(pattern=r"^[A-Za-z0-9]{6}$", description="6-character PNR code")]
+FlightNumber = Annotated[
+    str, Field(pattern=r"^[A-Za-z0-9]{2,3}-\d{2,4}$", description="Flight number, e.g. 6E-512")
+]
 
 READ_ONLY_MATH = ToolAnnotations(
     read_only_hint=True,
@@ -180,6 +183,74 @@ def create_server(
                 subject_sub=sub,
                 username=username,
                 pnr=pnr,
+            )
+
+        @mcp.tool(
+            meta={"scope": "ext:api"},
+            annotations=FLIGHT_READ_HINTS,
+            timeout=tool_timeout_seconds,
+        )
+        async def search_flights(
+            origin: AirportCode,
+            destination: AirportCode,
+            departure_date: IsoDate,
+        ) -> dict[str, Any]:
+            """Search available flights for a route and departure date."""
+            sub, username = _caller_identity()
+            return await flight_client.search_flights(
+                subject_sub=sub,
+                username=username,
+                origin=origin,
+                destination=destination,
+                departure_date=departure_date,
+            )
+
+        @mcp.tool(
+            meta={"scope": "ext:api"},
+            annotations=FLIGHT_READ_HINTS,
+            timeout=tool_timeout_seconds,
+        )
+        async def get_airport_weather(airport: AirportCode) -> dict[str, Any]:
+            """Get current airport weather and delay advisory for an IATA code."""
+            sub, username = _caller_identity()
+            return await flight_client.get_airport_weather(
+                subject_sub=sub,
+                username=username,
+                airport=airport,
+            )
+
+        @mcp.tool(
+            meta={"scope": "ext:api"},
+            annotations=FLIGHT_READ_HINTS,
+            timeout=tool_timeout_seconds,
+        )
+        async def get_flight_status(flight_number: FlightNumber) -> dict[str, Any]:
+            """Check live gate, terminal, and on-time status for a flight number."""
+            sub, username = _caller_identity()
+            return await flight_client.get_flight_status(
+                subject_sub=sub,
+                username=username,
+                flight_number=flight_number,
+            )
+
+        @mcp.tool(
+            meta={"scope": "ext:api"},
+            annotations=FLIGHT_READ_HINTS,
+            timeout=tool_timeout_seconds,
+        )
+        async def get_trip_overview(
+            origin: AirportCode,
+            destination: AirportCode,
+            departure_date: IsoDate,
+        ) -> dict[str, Any]:
+            """Run flight search plus origin & destination weather in parallel."""
+            sub, username = _caller_identity()
+            return await flight_client.get_trip_overview(
+                subject_sub=sub,
+                username=username,
+                origin=origin,
+                destination=destination,
+                departure_date=departure_date,
             )
 
     return mcp
