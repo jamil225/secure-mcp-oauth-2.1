@@ -2,6 +2,7 @@
 client_secret*.json
 policy.local.yaml
 learning/
+docs/
 .venv/
 .idea/
 __pycache__/

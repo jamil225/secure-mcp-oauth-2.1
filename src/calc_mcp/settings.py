@@ -35,6 +35,11 @@ class Settings(BaseSettings):
     oidc_client_secret: SecretStr | None = None
     oidc_audience: str | None = None
 
+    flight_api_url: str | None = None
+    flight_api_audience: str = "flight-booking-api"
+    flight_sts_issuer: str = "calc-mcp-sts"
+    flight_sts_secret: SecretStr | None = None
+
     @model_validator(mode="after")
     def _validate_provider_and_tls(self) -> Self:
         if self.auth_provider == "google":
@@ -55,11 +60,20 @@ class Settings(BaseSettings):
                     f"for {self.auth_provider} auth"
                 )
 
+        if self.flight_api_url is not None and not (
+            self.flight_sts_secret and len(self.flight_sts_secret.get_secret_value()) >= 32
+        ):
+            raise ValueError(
+                "FLIGHT_STS_SECRET (>= 32 chars) is required when FLIGHT_API_URL is set"
+            )
+
         if self.environment == "production":
             if not self.base_url.startswith("https://"):
                 raise ValueError("BASE_URL must use https:// in production")
             if self.oidc_config_url and not self.oidc_config_url.startswith("https://"):
                 raise ValueError("OIDC_CONFIG_URL must use https:// in production")
+            if self.flight_api_url and not self.flight_api_url.startswith("https://"):
+                raise ValueError("FLIGHT_API_URL must use https:// in production")
 
         return self
 

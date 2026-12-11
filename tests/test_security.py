@@ -10,7 +10,7 @@ from typing import Any
 import httpx2
 import pytest
 import uvicorn
-from fastmcp import Client
+from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth.providers.google import GoogleProvider
 from fastmcp.server.auth.providers.jwt import JWTVerifier, RSAKeyPair
@@ -18,11 +18,30 @@ from pydantic import SecretStr, ValidationError
 
 from calc_mcp.auth import build_auth
 from calc_mcp.rbac import load_policy
-from calc_mcp.server import create_server
+from calc_mcp.server import READ_ONLY_MATH, Num, _finite, create_server
 from calc_mcp.settings import Settings
 
 ISSUER = "https://test-idp.local"
 VALID_SIGNING_KEY = "a-strong-32-byte-minimum-signing-key-value!"
+
+
+def _create_calc_test_server(
+    auth: Any,
+    policy_path: Path,
+    **kwargs: Any,
+) -> FastMCP:
+    """Attach test-only add/multiply tools since production server.py comments them out."""
+    mcp = create_server(auth, policy_path, **kwargs)
+
+    @mcp.tool(meta={"scope": "calc:add"}, annotations=READ_ONLY_MATH)
+    def add(a: Num, b: Num) -> float:
+        return _finite(a + b)
+
+    @mcp.tool(meta={"scope": "calc:multiply"}, annotations=READ_ONLY_MATH)
+    def multiply(a: Num, b: Num) -> float:
+        return _finite(a * b)
+
+    return mcp
 
 
 def _free_port() -> int:
@@ -74,7 +93,7 @@ def server_url(keys: tuple[RSAKeyPair, RSAKeyPair], test_policy: Path) -> Iterat
         issuer=ISSUER,
         audience=mcp_url,
     )
-    mcp = create_server(
+    mcp = _create_calc_test_server(
         verifier,
         test_policy,
         rate_limit_rps=100.0,
@@ -413,7 +432,7 @@ async def test_internal_exception_masked_while_tool_error_preserved(
     port = _free_port()
     mcp_url = f"http://127.0.0.1:{port}/mcp"
     verifier = JWTVerifier(public_key=good_key.public_key, issuer=ISSUER, audience=mcp_url)
-    mcp = create_server(verifier, test_policy)
+    mcp = _create_calc_test_server(verifier, test_policy)
 
     @mcp.tool(meta={"scope": "calc:add"})
     def explode() -> float:
@@ -447,7 +466,7 @@ async def test_per_principal_rate_limiting_isolates_callers(
     mcp_url = f"http://127.0.0.1:{port}/mcp"
     verifier = JWTVerifier(public_key=good_key.public_key, issuer=ISSUER, audience=mcp_url)
     # Tight bucket: burst=4 (covers handshake + 2 calls; subsequent calls trip limiter).
-    mcp = create_server(
+    mcp = _create_calc_test_server(
         verifier,
         test_policy,
         rate_limit_rps=0.01,
@@ -549,7 +568,7 @@ async def test_missing_token_required_scope_rejected_at_http_boundary(
         audience=mcp_url,
         required_scopes=["mcp:access"],
     )
-    app = create_server(verifier, test_policy).http_app(transport="http")
+    app = _create_calc_test_server(verifier, test_policy).http_app(transport="http")
     srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
     thread = threading.Thread(target=srv.run, daemon=True)
     thread.start()
