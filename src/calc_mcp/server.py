@@ -67,6 +67,8 @@ def _finite(val: float) -> float:
 
 def _principal_bucket(_context: MiddlewareContext[Any]) -> str:
     """Isolate token-bucket rate limits per authenticated subject/client."""
+    # [FLOW 2 · Per-User Quota] Key rate limits by verified JWT `sub` so one runaway
+    # agent loop cannot exhaust capacity for other authenticated users.
     tok = get_access_token()
     if tok is not None:
         return tok.subject or tok.client_id or "authenticated"
@@ -75,6 +77,8 @@ def _principal_bucket(_context: MiddlewareContext[Any]) -> str:
 
 def _caller_identity() -> tuple[str, str]:
     """Return (sub, username) from the verified inbound JWT."""
+    # [FLOW 5 · Trusted Caller Identity] Pull `sub` and `username` strictly from the
+    # verified token context (never from LLM-supplied arguments) to prevent spoofing.
     tok = get_access_token()
     if tok is None:
         raise ToolError("unauthenticated caller")
@@ -105,6 +109,8 @@ def create_server(
     flight_client: FlightAPIClient | None = None,
 ) -> FastMCP:
     policy = load_policy(policy_path)
+    # [Request Pipeline Order] HTTP Bearer JWT verify (`auth`) -> Per-User Rate Limit
+    # (`RateLimitingMiddleware`) -> Role Check & SIEM Audit (`RBACMiddleware`) -> Tool.
     mcp = FastMCP(
         "flight-mcp",
         version=__version__,
@@ -244,6 +250,8 @@ def create_server(
             departure_date: IsoDate,
         ) -> dict[str, Any]:
             """Run flight search plus origin & destination weather in parallel."""
+            # Composite server-side fan-out avoids bouncing 3 intermediate JSON payloads
+            # back and forth through the LLM context window.
             sub, username = _caller_identity()
             return await flight_client.get_trip_overview(
                 subject_sub=sub,

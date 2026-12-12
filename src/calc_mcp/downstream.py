@@ -151,6 +151,9 @@ class TokenExchanger:
         if not subject_sub:
             raise ToolError("cannot exchange token without an authenticated subject")
         now = int(time.time())
+        # [FLOW 7 · Delegated (On-Behalf-Of) Token Exchange] Inbound MCP token stops here.
+        # Mint a 60s token scoped solely to `target_audience` carrying both human `sub`
+        # (who asked) and agent `act` (which MCP instance acted).
         payload: dict[str, Any] = {
             "iss": self._issuer,
             "aud": target_audience,
@@ -203,6 +206,8 @@ class FlightAPIClient:
         json_body: dict[str, Any] | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
+        # [FLOW 6 · 3-State Circuit Breaker Gate] Fails fast with zero HTTP traffic when OPEN;
+        # allows a single trial probe after cooldown when HALF_OPEN.
         await self._breaker.before_call()
 
         downstream_jwt = self._exchanger.exchange(
@@ -222,6 +227,8 @@ class FlightAPIClient:
         url = f"{self._base_url}{path}"
         last_error = "unknown downstream failure"
 
+        # [FLOW 8 · Bounded Exponential Backoff + Idempotency] Retries only transient
+        # network/502/503/504 faults; 4xx client errors release HALF_OPEN without tripping.
         async with httpx2.AsyncClient(timeout=self._timeout_seconds) as client:
             for attempt in range(self._max_retries + 1):
                 try:
@@ -386,6 +393,8 @@ class FlightAPIClient:
         username: str = "",
     ) -> dict[str, Any]:
         """Fan out flight search + origin/destination weather concurrently via asyncio.gather."""
+        # [FLOW 6b · Concurrent Downstream Fan-Out] Executes all 3 GET calls in ~1 network
+        # round-trip instead of 3 serial trips.
         flights, origin_weather, dest_weather = await asyncio.gather(
             self.search_flights(
                 subject_sub=subject_sub,
