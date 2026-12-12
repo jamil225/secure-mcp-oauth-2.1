@@ -111,6 +111,8 @@ class RBACMiddleware(Middleware):
         context: MiddlewareContext[mt.ListToolsRequest],
         call_next: CallNext[mt.ListToolsRequest, Sequence[Tool]],
     ) -> Sequence[Tool]:
+        # [FLOW 3 · Hide Unauthorized Tools (UX + Context Savings)] Only return tools
+        # whose required scope is in the caller's verified role scopes.
         caller = self._caller()
         tools = await call_next(context)
         return [t for t in tools if (t.meta or {}).get("scope") in caller.scopes]
@@ -120,6 +122,8 @@ class RBACMiddleware(Middleware):
         context: MiddlewareContext[mt.CallToolRequestParams],
         call_next: CallNext[mt.CallToolRequestParams, Any],
     ) -> Any:
+        # [FLOW 4 · Enforce Scope on Execution + SIEM Audit] Hiding in tools/list is UX,
+        # not security. Re-check scope here to block direct crafted calls with 403.
         start = time.perf_counter()
         caller = self._caller()
         name = context.message.name
